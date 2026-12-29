@@ -50,8 +50,6 @@ if (process.env.NODE_ENV !== "test") {
 
 const MAX_ACTIVE_SESSIONS = 20;
 
-
-
 const createUserSession = async (user, req) => {
   const sessionId = crypto.randomUUID();
   const now = new Date().toISOString();
