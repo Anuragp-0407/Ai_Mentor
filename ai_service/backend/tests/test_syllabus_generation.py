@@ -17,13 +17,16 @@ from backend.api import (
     FlashcardRequest,
     LessonRequest,
     QuizRequest,
+    QuizResponse,
     SyllabusRequest,
     generate_flashcards,
     generate_lesson_script,
     generate_quiz,
     generate_syllabus,
 )
+from backend.schemas.lessons import SyllabusResponse
 from backend.services.providers.base import extract_json
+from backend.services.providers.manager import hint_reveals_answer
 
 VALID_SYLLABUS = {
     "modules": [
@@ -161,6 +164,7 @@ class TestGenerateSyllabus(unittest.TestCase):
         self.assertEqual(result, VALID_SYLLABUS)
         gemini_call = mock_gemini.models.generate_content.call_args.kwargs
         self.assertEqual(gemini_call["config"].response_mime_type, "application/json")
+        self.assertEqual(gemini_call["config"].response_schema, SyllabusResponse)
         self.assertIn('"modules"', gemini_call["config"].system_instruction)
 
         groq_call = mock_groq.chat.completions.create.call_args.kwargs
@@ -169,15 +173,63 @@ class TestGenerateSyllabus(unittest.TestCase):
 
     @patch("api.groq_client")
     @patch("api.gemini_client")
-    def test_parses_syllabus_with_extra_text_and_code_fences(self, mock_gemini, mock_groq):
+    def test_fenced_syllabus_json_triggers_fallback(self, mock_gemini, mock_groq):
         mock_gemini.models.generate_content.return_value.text = (
-            f"Here is the syllabus:\n```json\n{json.dumps(VALID_SYLLABUS)}\n```\nHope this helps!"
+            f"```json\n{json.dumps(VALID_SYLLABUS)}\n```"
         )
+        mock_groq.chat.completions.create.return_value.choices = [
+            Mock(message=Mock(content=json.dumps(VALID_SYLLABUS)))
+        ]
 
         result = generate_syllabus(self.request)
 
         self.assertEqual(result, VALID_SYLLABUS)
-        mock_groq.chat.completions.create.assert_not_called()
+        mock_groq.chat.completions.create.assert_called_once()
+
+    @patch("api.groq_client")
+    @patch("api.gemini_client")
+    def test_conversational_syllabus_json_triggers_fallback(self, mock_gemini, mock_groq):
+        mock_gemini.models.generate_content.return_value.text = (
+            f"Here is the syllabus:\n{json.dumps(VALID_SYLLABUS)}\nHope this helps!"
+        )
+        mock_groq.chat.completions.create.return_value.choices = [
+            Mock(message=Mock(content=json.dumps(VALID_SYLLABUS)))
+        ]
+
+        result = generate_syllabus(self.request)
+
+        self.assertEqual(result, VALID_SYLLABUS)
+        mock_groq.chat.completions.create.assert_called_once()
+
+    @patch("api.groq_client")
+    @patch("api.gemini_client")
+    def test_fenced_syllabus_from_both_providers_returns_503(self, mock_gemini, mock_groq):
+        fenced = f"```json\n{json.dumps(VALID_SYLLABUS)}\n```"
+        mock_gemini.models.generate_content.return_value.text = fenced
+        mock_groq.chat.completions.create.return_value.choices = [
+            Mock(message=Mock(content=fenced))
+        ]
+
+        with self.assertRaises(HTTPException) as context:
+            generate_syllabus(self.request)
+
+        self.assertEqual(context.exception.status_code, 503)
+        self.assertEqual(context.exception.detail, "Failed to generate syllabus")
+
+    @patch("api.groq_client")
+    @patch("api.gemini_client")
+    def test_conversational_syllabus_from_both_providers_returns_503(self, mock_gemini, mock_groq):
+        wrapped = f"Here is the syllabus:\n{json.dumps(VALID_SYLLABUS)}\nHope this helps!"
+        mock_gemini.models.generate_content.return_value.text = wrapped
+        mock_groq.chat.completions.create.return_value.choices = [
+            Mock(message=Mock(content=wrapped))
+        ]
+
+        with self.assertRaises(HTTPException) as context:
+            generate_syllabus(self.request)
+
+        self.assertEqual(context.exception.status_code, 503)
+        self.assertEqual(context.exception.detail, "Failed to generate syllabus")
 
     @patch("api.groq_client")
     @patch("api.gemini_client")
@@ -220,6 +272,234 @@ class TestGenerateSyllabus(unittest.TestCase):
         mock_groq.chat.completions.create.assert_called_once()
 
 
+class TestHintRevealsAnswer(unittest.TestCase):
+    def test_rejects_complete_answer(self):
+        self.assertTrue(hint_reveals_answer("Mars", "Mars"))
+
+    def test_matching_is_case_insensitive(self):
+        self.assertTrue(hint_reveals_answer("Mars", "mArS!"))
+
+    def test_allows_partial_clue(self):
+        self.assertFalse(hint_reveals_answer("Mars", "Known as the red planet"))
+
+    def test_respects_word_boundaries(self):
+        self.assertFalse(hint_reveals_answer("art", "Earth"))
+
+    def test_detects_multiword_answer(self):
+        self.assertTrue(hint_reveals_answer("New York", "A clue about New York!"))
+
+    def test_normalizes_extra_spaces(self):
+        self.assertTrue(hint_reveals_answer("New York", "Clue: New   York"))
+
+    def test_empty_answer_does_not_match(self):
+        self.assertFalse(hint_reveals_answer("   ", "Any hint"))
+
+
+class TestGenerateQuiz(unittest.TestCase):
+    def setUp(self):
+        self.request = QuizRequest(lesson="Loops repeat instructions.")
+
+    @patch("api.groq_client")
+    @patch("api.gemini_client")
+    def test_gemini_returns_valid_unfenced_json_with_native_config(self, mock_gemini, mock_groq):
+        mock_gemini.models.generate_content.return_value.text = json.dumps(VALID_QUIZ)
+
+        result = generate_quiz(self.request)
+
+        self.assertIsInstance(result, QuizResponse)
+        self.assertEqual(len(result.questions), 4)
+        gemini_call = mock_gemini.models.generate_content.call_args.kwargs
+        self.assertEqual(gemini_call["config"].response_mime_type, "application/json")
+        self.assertEqual(gemini_call["config"].response_schema, QuizResponse)
+        mock_groq.chat.completions.create.assert_not_called()
+
+    @patch("api.groq_client")
+    @patch("api.gemini_client")
+    def test_gemini_failure_falls_back_to_groq_with_json_mode(self, mock_gemini, mock_groq):
+        mock_gemini.models.generate_content.side_effect = Exception("Gemini down")
+        mock_groq.chat.completions.create.return_value.choices = [
+            Mock(message=Mock(content=json.dumps(VALID_QUIZ)))
+        ]
+
+        result = generate_quiz(self.request)
+
+        self.assertEqual(len(result.questions), 4)
+        groq_call = mock_groq.chat.completions.create.call_args.kwargs
+        self.assertEqual(groq_call["response_format"], {"type": "json_object"})
+        mock_groq.chat.completions.create.assert_called_once()
+
+    @patch("api.groq_client")
+    @patch("api.gemini_client")
+    def test_invalid_json_triggers_groq_fallback(self, mock_gemini, mock_groq):
+        mock_gemini.models.generate_content.return_value.text = "not valid json"
+        mock_groq.chat.completions.create.return_value.choices = [
+            Mock(message=Mock(content=json.dumps(VALID_QUIZ)))
+        ]
+
+        result = generate_quiz(self.request)
+
+        self.assertEqual(len(result.questions), 4)
+        mock_groq.chat.completions.create.assert_called_once()
+
+    @patch("api.groq_client")
+    @patch("api.gemini_client")
+    def test_invalid_schema_triggers_groq_fallback(self, mock_gemini, mock_groq):
+        mock_gemini.models.generate_content.return_value.text = json.dumps(
+            {"questions": [{"question": "Missing fields"}]}
+        )
+        mock_groq.chat.completions.create.return_value.choices = [
+            Mock(message=Mock(content=json.dumps(VALID_QUIZ)))
+        ]
+
+        result = generate_quiz(self.request)
+
+        self.assertEqual(len(result.questions), 4)
+        mock_groq.chat.completions.create.assert_called_once()
+
+    @patch("api.groq_client")
+    @patch("api.gemini_client")
+    def test_fenced_quiz_json_is_rejected(self, mock_gemini, mock_groq):
+        fenced = f"```json\n{json.dumps(VALID_QUIZ)}\n```"
+        mock_gemini.models.generate_content.return_value.text = fenced
+        mock_groq.chat.completions.create.return_value.choices = [
+            Mock(message=Mock(content=fenced))
+        ]
+
+        with self.assertRaises(HTTPException) as context:
+            generate_quiz(self.request)
+
+        self.assertEqual(context.exception.status_code, 503)
+        self.assertEqual(context.exception.detail, "Failed to generate quiz")
+
+    @patch("api.groq_client")
+    @patch("api.gemini_client")
+    def test_conversational_text_around_quiz_json_is_rejected(self, mock_gemini, mock_groq):
+        wrapped = f"Here is your quiz:\n{json.dumps(VALID_QUIZ)}"
+        mock_gemini.models.generate_content.return_value.text = wrapped
+        mock_groq.chat.completions.create.return_value.choices = [
+            Mock(message=Mock(content=wrapped))
+        ]
+
+        with self.assertRaises(HTTPException) as context:
+            generate_quiz(self.request)
+
+        self.assertEqual(context.exception.status_code, 503)
+        self.assertEqual(context.exception.detail, "Failed to generate quiz")
+
+    @patch("api.groq_client")
+    @patch("api.gemini_client")
+    def test_both_providers_failing_raises_503_not_empty_quiz(self, mock_gemini, mock_groq):
+        mock_gemini.models.generate_content.side_effect = Exception("Gemini down")
+        mock_groq.chat.completions.create.side_effect = Exception("Groq down")
+
+        with self.assertRaises(HTTPException) as context:
+            generate_quiz(self.request)
+
+        self.assertEqual(context.exception.status_code, 503)
+        self.assertEqual(context.exception.detail, "Failed to generate quiz")
+        self.assertEqual(mock_gemini.models.generate_content.call_count, 2)
+        self.assertEqual(mock_groq.chat.completions.create.call_count, 2)
+
+    @patch("api.groq_client")
+    @patch("api.gemini_client")
+    def test_enforces_four_questions_and_four_options(self, mock_gemini, mock_groq):
+        too_few_questions = {"questions": VALID_QUIZ["questions"][:3]}
+        too_few_options = {
+            "questions": [{**q, "options": ["A", "B", "C"]} for q in VALID_QUIZ["questions"]]
+        }
+        mock_gemini.models.generate_content.return_value.text = json.dumps(too_few_questions)
+        mock_groq.chat.completions.create.return_value.choices = [
+            Mock(message=Mock(content=json.dumps(too_few_options)))
+        ]
+
+        with self.assertRaises(HTTPException) as context:
+            generate_quiz(self.request)
+
+        self.assertEqual(context.exception.status_code, 503)
+        self.assertEqual(context.exception.detail, "Failed to generate quiz")
+
+    @patch("api.groq_client")
+    @patch("api.gemini_client")
+    def test_fenced_gemini_quiz_falls_back_to_valid_groq(self, mock_gemini, mock_groq):
+        mock_gemini.models.generate_content.return_value.text = (
+            f"```json\n{json.dumps(VALID_QUIZ)}\n```"
+        )
+        mock_groq.chat.completions.create.return_value.choices = [
+            Mock(message=Mock(content=json.dumps(VALID_QUIZ)))
+        ]
+
+        result = generate_quiz(self.request)
+
+        self.assertIsInstance(result, QuizResponse)
+        self.assertEqual(len(result.questions), 4)
+        mock_gemini.models.generate_content.assert_called_once()
+        mock_groq.chat.completions.create.assert_called_once()
+
+    @patch("api.groq_client")
+    @patch("api.gemini_client")
+    def test_correct_index_out_of_range_is_rejected(self, mock_gemini, mock_groq):
+        below_range = {"questions": [{**q, "correct_index": -1} for q in VALID_QUIZ["questions"]]}
+        above_range = {"questions": [{**q, "correct_index": 4} for q in VALID_QUIZ["questions"]]}
+        mock_gemini.models.generate_content.return_value.text = json.dumps(below_range)
+        mock_groq.chat.completions.create.return_value.choices = [
+            Mock(message=Mock(content=json.dumps(above_range)))
+        ]
+
+        with self.assertRaises(HTTPException) as context:
+            generate_quiz(self.request)
+
+        self.assertEqual(context.exception.status_code, 503)
+        self.assertEqual(context.exception.detail, "Failed to generate quiz")
+
+    @patch("api.groq_client")
+    @patch("api.gemini_client")
+    def test_duplicate_quiz_options_are_rejected(self, mock_gemini, mock_groq):
+        duplicate_options = {
+            "questions": [{**q, "options": ["A", "a", "B", "C"]} for q in VALID_QUIZ["questions"]]
+        }
+        mock_gemini.models.generate_content.return_value.text = json.dumps(duplicate_options)
+        mock_groq.chat.completions.create.return_value.choices = [
+            Mock(message=Mock(content=json.dumps(duplicate_options)))
+        ]
+
+        with self.assertRaises(HTTPException) as context:
+            generate_quiz(self.request)
+
+        self.assertEqual(context.exception.status_code, 503)
+        self.assertEqual(context.exception.detail, "Failed to generate quiz")
+
+    @patch("api.groq_client")
+    @patch("api.gemini_client")
+    def test_blank_quiz_options_are_rejected(self, mock_gemini, mock_groq):
+        blank_options = {
+            "questions": [{**q, "options": ["A", "   ", "B", "C"]} for q in VALID_QUIZ["questions"]]
+        }
+        mock_gemini.models.generate_content.return_value.text = json.dumps(blank_options)
+        mock_groq.chat.completions.create.return_value.choices = [
+            Mock(message=Mock(content=json.dumps(blank_options)))
+        ]
+
+        with self.assertRaises(HTTPException) as context:
+            generate_quiz(self.request)
+
+        self.assertEqual(context.exception.status_code, 503)
+        self.assertEqual(context.exception.detail, "Failed to generate quiz")
+
+    @patch("api.groq_client")
+    @patch("api.gemini_client")
+    def test_both_providers_timing_out_do_not_retry_cycle(self, mock_gemini, mock_groq):
+        mock_gemini.models.generate_content.side_effect = TimeoutError("Gemini timed out")
+        mock_groq.chat.completions.create.side_effect = TimeoutError("Groq timed out")
+
+        with self.assertRaises(HTTPException) as context:
+            generate_quiz(self.request)
+
+        self.assertEqual(context.exception.status_code, 503)
+        self.assertEqual(context.exception.detail, "Failed to generate quiz")
+        mock_gemini.models.generate_content.assert_called_once()
+        mock_groq.chat.completions.create.assert_called_once()
+
+
 class TestGenerateFlashcards(unittest.TestCase):
     def setUp(self):
         self.request = FlashcardRequest(
@@ -246,6 +526,85 @@ class TestGenerateFlashcards(unittest.TestCase):
         self.assertEqual(len(result), 5)
         self.assertEqual([card.id for card in result], [1, 2, 3, 4, 5])
         self.assertEqual(result[0].front, "Question 1?")
+        mock_groq.chat.completions.create.assert_not_called()
+
+    @patch("api.groq_client")
+    @patch("api.gemini_client")
+    def test_cloze_mode_accepts_one_blank_per_card(self, mock_gemini, mock_groq):
+        cards = [
+            {
+                "id": index,
+                "front": f"Question ___ {index}?",
+                "back": f"Answer {index}.",
+                "hint": f"Hint {index}.",
+            }
+            for index in range(1, 6)
+        ]
+        mock_gemini.models.generate_content.return_value.text = json.dumps(cards)
+
+        request = FlashcardRequest(
+            transcript="A transcript about event loops.",
+            count=5,
+            mode="cloze",
+        )
+
+        result = generate_flashcards(request)
+
+        self.assertEqual(len(result), 5)
+        self.assertTrue(all(card.front.count("___") == 1 for card in result))
+        self.assertEqual([card.id for card in result], [1, 2, 3, 4, 5])
+        mock_groq.chat.completions.create.assert_not_called()
+
+    @patch("api.groq_client")
+    @patch("api.gemini_client")
+    def test_cloze_mode_rejects_multiple_blanks(self, mock_gemini, mock_groq):
+        cards = [
+            {
+                "id": index,
+                "front": f"Question ___ ___ {index}?",
+                "back": f"Answer {index}.",
+                "hint": f"Hint {index}.",
+            }
+            for index in range(1, 6)
+        ]
+        mock_gemini.models.generate_content.return_value.text = json.dumps(cards)
+
+        request = FlashcardRequest(
+            transcript="A transcript about event loops.",
+            count=5,
+            mode="cloze",
+        )
+
+        with self.assertRaises(HTTPException) as context:
+            generate_flashcards(request)
+
+        self.assertEqual(context.exception.status_code, 503)
+        mock_groq.chat.completions.create.assert_not_called()
+
+    @patch("api.groq_client")
+    @patch("api.gemini_client")
+    def test_cloze_mode_rejects_missing_blank(self, mock_gemini, mock_groq):
+        cards = [
+            {
+                "id": index,
+                "front": f"Question {index}?",
+                "back": f"Answer {index}.",
+                "hint": f"Hint {index}.",
+            }
+            for index in range(1, 6)
+        ]
+        mock_gemini.models.generate_content.return_value.text = json.dumps(cards)
+
+        request = FlashcardRequest(
+            transcript="A transcript about event loops.",
+            count=5,
+            mode="cloze",
+        )
+
+        with self.assertRaises(HTTPException) as context:
+            generate_flashcards(request)
+
+        self.assertEqual(context.exception.status_code, 503)
         mock_groq.chat.completions.create.assert_not_called()
 
     @patch("api.groq_client")
@@ -284,6 +643,30 @@ class TestGenerateFlashcards(unittest.TestCase):
             generate_flashcards(self.request)
 
         self.assertEqual(context.exception.status_code, 503)
+        mock_groq.chat.completions.create.assert_not_called()
+
+    @patch("api.groq_client")
+    @patch("api.gemini_client")
+    def test_retries_when_hint_reveals_complete_answer(self, mock_gemini, mock_groq):
+        invalid_cards = [
+            {
+                "id": index,
+                "front": f"Question {index}?",
+                "back": "Mars",
+                "hint": "Mars",
+            }
+            for index in range(1, 6)
+        ]
+        mock_gemini.models.generate_content.side_effect = [
+            Mock(text=json.dumps(invalid_cards)),
+            Mock(text=json.dumps(self.cards)),
+        ]
+
+        result = generate_flashcards(self.request)
+
+        self.assertEqual(len(result), 5)
+        self.assertEqual(result[0].back, "Answer 1.")
+        self.assertEqual(mock_gemini.models.generate_content.call_count, 2)
         mock_groq.chat.completions.create.assert_not_called()
 
     def test_count_must_be_between_five_and_ten(self):

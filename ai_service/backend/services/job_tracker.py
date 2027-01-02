@@ -8,9 +8,11 @@ import os
 import re
 import uuid
 import time
-from typing import Any
+from pathlib import Path
+from typing import Any, BinaryIO, Iterator
 from cachetools import TTLCache
 
+from backend import config
 from backend.schemas.lessons import LessonRequest
 
 # Shared state
@@ -62,10 +64,19 @@ job_status: JobStatusCache = JobStatusCache(maxsize=1000, ttl=3600)
 generation_cache: TTLCache = TTLCache(maxsize=1000, ttl=3600)
 
 
-def compute_cache_key(data: LessonRequest) -> str:
-    """Compute a canonical SHA-256 hash for identical lesson generation parameters."""
+def compute_cache_key(data: LessonRequest, revision: str | None = None) -> str:
+    """Compute a canonical SHA-256 hash for identical lesson generation parameters.
+
+    Includes ``generation_revision`` (defaults to ``config.LESSON_CACHE_REVISION``,
+    which defaults to ``"1"``). Bump the revision whenever lesson prompts, models,
+    or generation settings change so previously cached entries become misses.
+    Avoid timestamps or per-request randomness.
+    """
+    raw_revision = config.LESSON_CACHE_REVISION if revision is None else revision
+    cache_revision = str(raw_revision).strip() or config.DEFAULT_LESSON_CACHE_REVISION
     cache_data = json.dumps(
         {
+            "generation_revision": cache_revision,
             "course": data.course,
             "topic": data.topic,
             "celebrity": data.celebrity,
@@ -95,14 +106,26 @@ def compute_base_filename(topic: str, force: bool = False) -> str:
 
     timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     unique_suffix = uuid.uuid4().hex[:8]
-    return f"{topic_clean}_{timestamp}_{unique_suffix}"
+
+    filename_suffix = f"_{timestamp}_{unique_suffix}"
+
+    max_extension_bytes = max(
+        len(ext.encode("utf-8")) for ext in (".txt", ".mp3", ".mp4", ".vtt", ".srt")
+    )
+
+    topic_budget = 255 - len(filename_suffix.encode("utf-8")) - max_extension_bytes
+
+    topic_clean = topic_clean.encode("utf-8")[:topic_budget].decode("utf-8", errors="ignore")
+
+    return f"{topic_clean}{filename_suffix}"
 
 
 def remove_failed_generation_cache(base_filename: str) -> None:
     """Remove cache entries that still point to this failed job."""
-    for key, cached_filename in list(generation_cache.items()):
-        if cached_filename == base_filename:
-            generation_cache.pop(key, None)
+    with job_lock:
+        for key, cached_filename in list(generation_cache.items()):
+            if cached_filename == base_filename:
+                generation_cache.pop(key, None)
 
 
 def queue_job(base_filename: str, cache_key: str | None = None, force: bool = False) -> None:
@@ -246,6 +269,29 @@ def get_job_status(job_id: str) -> dict[str, Any]:
     return status_data
 
 
+def resolve_transcript_path(base_dir: str, filename: str) -> Path:
+    """Resolve a transcript path while preventing directory traversal."""
+    if not isinstance(filename, str) or not re.fullmatch(r"[\w-]+\.txt", filename):
+        raise ValueError("Invalid transcript filename")
+
+    transcript_dir = (Path(base_dir) / "outputs" / "text").resolve()
+    file_path = (transcript_dir / filename).resolve()
+
+    if not file_path.is_relative_to(transcript_dir):
+        raise ValueError("Invalid transcript filename")
+
+    return file_path
+
+
+def iter_transcript(stream: BinaryIO) -> Iterator[bytes]:
+    """Yield transcript data in bounded 64 KiB chunks."""
+    try:
+        while chunk := stream.read(64 * 1024):
+            yield chunk
+    finally:
+        stream.close()
+
+
 def get_transcript_content(base_dir: str, filename: str) -> dict[str, str]:
     """Read saved transcript content safely."""
     if not isinstance(filename, str) or not re.fullmatch(r"[\w-]+\.txt", filename):
@@ -265,3 +311,46 @@ def get_transcript_content(base_dir: str, filename: str) -> dict[str, str]:
             return {"content": file.read()}
 
     return {"error": "Transcript not found"}
+
+
+def get_cached_job(
+    cache_key: str | None,
+    force: bool = False,
+) -> str | None:
+    """Return an existing job ID using a lock-protected cache lookup."""
+    if force or not cache_key:
+        return None
+
+    with job_lock:
+        return generation_cache.get(cache_key)
+
+
+def get_or_queue_job(
+    base_filename: str,
+    cache_key: str | None = None,
+    force: bool = False,
+    max_active_jobs: int = 2,
+) -> tuple[bool, str | None]:
+    """
+    Atomically reuse an existing generation or register a new job.
+
+    Returns:
+        (True, base_filename): A new job was queued.
+        (False, existing_job_id): An identical job already exists.
+        (False, None): Active-job capacity is full.
+    """
+    with job_lock:
+        if not force and cache_key:
+            existing_job_id = generation_cache.get(cache_key)
+            if existing_job_id is not None:
+                return False, existing_job_id
+
+        if len(active_jobs) >= max_active_jobs:
+            return False, None
+
+        queue_job(
+            base_filename,
+            cache_key=cache_key,
+            force=force,
+        )
+        return True, base_filename

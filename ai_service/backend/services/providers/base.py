@@ -8,6 +8,7 @@ from typing import Any
 
 from backend.schemas.lessons import (
     ExplainCodeRequest,
+    ExplainCodeResponse,
     Flashcard,
     FlashcardRequest,
     LessonRequest,
@@ -204,6 +205,32 @@ class BaseAIProvider(ABC):
             )
             raise
 
+    def _complete_strict_json(
+        self,
+        system_instruction: str,
+        user_data: dict[str, Any],
+        *,
+        label: str,
+        response_schema: Any = None,
+        **kwargs: Any,
+    ) -> Any:
+        text = self._complete_text(
+            system_instruction,
+            user_data,
+            json_mode=True,
+            response_schema=response_schema,
+            **kwargs,
+        )
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError as json_error:
+            log_event(
+                "ERROR",
+                f"{self.provider_name} returned invalid {label} JSON",
+                error=short_error(json_error),
+            )
+            raise
+
     # -------------------------------------------------------- template methods
 
     def generate_lesson_script(self, data: LessonRequest) -> tuple[str, str, str]:
@@ -237,12 +264,12 @@ class BaseAIProvider(ABC):
         """Generate structured course syllabus."""
         system_instruction, user_data = syllabus_prompt(data)
         log_event("RUN", f"Generating syllabus with {self.provider_name}")
-        syllabus_data = self._complete_json(
+        syllabus_data = self._complete_strict_json(
             system_instruction,
             user_data,
             label="syllabus",
+            response_schema=SyllabusResponse,
             max_tokens=1000,
-            json_mode=True,
         )
         validated_syllabus = SyllabusResponse.model_validate(syllabus_data)
         return validated_syllabus.model_dump()
@@ -277,10 +304,11 @@ class BaseAIProvider(ABC):
         user_data = {"lesson": data.lesson}
 
         log_event("RUN", f"Trying {self.provider_name} for quiz")
-        quiz_data = self._complete_json(
+        quiz_data = self._complete_strict_json(
             system_instruction,
             user_data,
             label="quiz",
+            response_schema=QuizResponse,
             max_tokens=2000,
         )
         validated_quiz = QuizResponse.model_validate(quiz_data)
@@ -379,6 +407,16 @@ class BaseAIProvider(ABC):
             "mode": data.mode,
             "code": data.code,
         }
+        if data.start_line is not None:
+            user_data["selected_lines"] = {
+                "start": data.start_line,
+                "end": data.end_line,
+            }
+            system_instruction += (
+                "\n\nExplain and report issues only for the lines in selected_lines "
+                "(counted from 1, both ends included). Use the rest of the code as "
+                "context, and keep the original line numbers."
+            )
 
         log_event("RUN", f"Trying {self.provider_name} for code analysis")
         result = self._complete_json(
@@ -389,7 +427,4 @@ class BaseAIProvider(ABC):
             temperature=0.2,
             max_tokens=4000,
         )
-        if not isinstance(result, dict) or not EXPLAIN_CODE_REQUIRED_KEYS.issubset(result):
-            raise ValueError("AI response is missing required fields.")
-
-        return result
+        return ExplainCodeResponse.model_validate(result).model_dump()
