@@ -485,3 +485,73 @@ def test_syllabus_and_quiz_reject_empty_or_oversized_inputs(
     if limit:
         assert limit in response.json()["detail"][0]["msg"]
     provider_mock.assert_not_called()
+
+
+CODE_REPLY = {
+    "summary": "",
+    "explanation": [],
+    "issues": [],
+    "suggested_code": "",
+    "time_complexity": "",
+    "space_complexity": "",
+}
+
+
+def line_range_payload(newline="\n", trailing=False, **extra):
+    code = newline.join(f"x{i} = {i}" for i in range(1, 11))
+    if trailing:
+        code += newline
+    return {"code": code, "language": "python", "mode": "explain", **extra}
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+@pytest.mark.parametrize("trailing", [False, True])
+@pytest.mark.parametrize(("start", "end"), [(4, 7), (5, 5), (8, 10)])
+def test_line_range_is_accepted(client, monkeypatch, newline, trailing, start, end):
+    monkeypatch.setattr(provider_manager, "explain_code", lambda data: CODE_REPLY)
+    payload = line_range_payload(newline, trailing, start_line=start, end_line=end)
+    assert client.post("/explain-code", json=payload).status_code == 200
+
+
+@pytest.mark.parametrize(
+    "bad_range",
+    [
+        {"start_line": 4},
+        {"end_line": 7},
+        {"start_line": 0, "end_line": 3},
+        {"start_line": 1, "end_line": 0},
+        {"start_line": 7, "end_line": 4},
+        {"start_line": 4, "end_line": 11},
+        {"start_line": 11, "end_line": 11},
+    ],
+)
+def test_line_range_invalid_is_rejected(client, monkeypatch, bad_range):
+    calls = []
+    monkeypatch.setattr(provider_manager, "explain_code", calls.append)
+    payload = line_range_payload(trailing=True, **bad_range)
+    assert client.post("/explain-code", json=payload).status_code == 422
+    assert calls == []
+
+
+@pytest.mark.parametrize("provider_name", ["gemini_provider", "groq_provider"])
+@pytest.mark.parametrize("mode", ["explain", "debug", "optimize"])
+@pytest.mark.parametrize("selected", [True, False])
+def test_line_range_reaches_provider(monkeypatch, provider_name, mode, selected):
+    from backend.schemas.lessons import ExplainCodeRequest
+
+    sent = {}
+
+    def fake_complete(system_instruction, user_data, **_kwargs):
+        sent.update(prompt=system_instruction, data=user_data)
+        return CODE_REPLY
+
+    provider = getattr(provider_manager, provider_name)
+    monkeypatch.setattr(provider, "_complete_json", fake_complete)
+    extra = {"start_line": 4, "end_line": 7} if selected else {}
+    payload = line_range_payload(**extra)
+    payload["mode"] = mode
+    provider.explain_code(ExplainCodeRequest(**payload))
+
+    expected = {"start": 4, "end": 7} if selected else None
+    assert sent["data"].get("selected_lines") == expected
+    assert ("selected_lines" in sent["prompt"]) is selected

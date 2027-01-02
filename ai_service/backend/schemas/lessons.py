@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from backend.schemas.provider import CodeExplanationLine, CodeIssue
 
@@ -67,6 +67,20 @@ class ExplainCodeRequest(APIRequest):
     code: str = Field(..., min_length=1, max_length=20000)
     language: str = Field(..., min_length=1, max_length=50)
     mode: str = Field(..., pattern=r"^(explain|debug|optimize)$")
+    start_line: int | None = Field(default=None, ge=1)
+    end_line: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="after")
+    def validate_line_range(self):
+        if self.start_line is None and self.end_line is None:
+            return self
+        if self.start_line is None or self.end_line is None:
+            raise ValueError("Give both start_line and end_line.")
+        if self.start_line > self.end_line:
+            raise ValueError("start_line must not be after end_line.")
+        if self.end_line > len(self.code.splitlines()):
+            raise ValueError("end_line is past the last line.")
+        return self
 
 
 class ExplainCodeResponse(BaseModel):
