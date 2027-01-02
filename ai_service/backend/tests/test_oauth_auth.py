@@ -103,6 +103,9 @@ def build_jwt_test_app(monkeypatch, scope="ai:access"):
 
     monkeypatch.setattr(oauth_auth, "PyJWKClient", FakeJWKS)
 
+
+
+
     test_app = FastAPI()
     test_app.add_middleware(oauth_auth.OAuth2Middleware)
 

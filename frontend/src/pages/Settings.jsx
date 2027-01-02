@@ -712,6 +712,7 @@ export default function Settings() {
         const notifications = data?.notifications
           ? JSON.parse(JSON.stringify(data.notifications))
           : null;
+
         const resolvedLanguage = resolvePreferredLocale({
           serverLocale: data?.appearance?.language,
           storedLocale: readStoredLocale() || i18n.resolvedLanguage || i18n.language,
@@ -735,9 +736,6 @@ export default function Settings() {
           },
         }));
 
-        if (data?.appearance?.theme) {
-          setTheme(data.appearance.theme === "system" ? "auto" : data.appearance.theme);
-        }
         setOriginalNotifications(notifications);
         setSavedLanguage(resolvedLanguage);
         if (i18n.resolvedLanguage !== resolvedLanguage || i18n.language !== resolvedLanguage) {
