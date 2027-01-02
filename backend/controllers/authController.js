@@ -5,10 +5,12 @@ import { Op } from "sequelize";
 import {
   ensureProfileCompleteness,
   formatFullName,
+  formatPublicUserProfile,
   resolveGoogleProfileNames,
 } from "../utils/userUtils.js";
 import { cert, getApps, initializeApp } from "firebase-admin/app";
 import { authServices } from "../services/authExternalServices.js";
+import { normalizeEmail } from "../schemas/authSchema.js";
 import {
   AppError,
   BadRequestError,
@@ -80,7 +82,8 @@ const generateToken = (id, sid) => {
 
 // Centralized logic moved to userUtils.js
 const register = async (req, res, next) => {
-  const { firstName, lastName, name, email, password } = req.body;
+  const { firstName, lastName, name, password } = req.body;
+  const email = normalizeEmail(req.body.email);
 
   try {
     const userExists = await User.findOne({ where: { email } });
@@ -88,7 +91,7 @@ const register = async (req, res, next) => {
       return forwardError(next, res, new ConflictError("User already exists"));
     }
 
-    const fullName = formatFullName(firstName, lastName) || name;
+    const fullName = name || formatFullName(firstName, lastName);
     const user = await User.create({
       firstName,
       lastName,
@@ -100,18 +103,7 @@ const register = async (req, res, next) => {
     await ensureProfileCompleteness(user);
     const sessionId = await createUserSession(user, req);
     res.status(201).json({
-      id: user.id,
-      firstName: user.firstName,
-      lastName: user.lastName,
-      name: user.name,
-      email: user.email,
-      role: user.role,
-      bio: user.bio,
-      avatar_url: user.avatar_url,
-      isProfileComplete: user.isProfileComplete,
-      googleId: user.googleId,
-      hasPassword: !!user.password,
-      purchasedCourses: user.purchasedCourses,
+      ...formatPublicUserProfile(user),
       isNewUser: true,
       token: generateToken(user.id, sessionId),
     });
@@ -132,7 +124,8 @@ const register = async (req, res, next) => {
 };
 
 const login = async (req, res, next) => {
-  const { email, password } = req.body;
+  const { password } = req.body;
+  const email = normalizeEmail(req.body.email);
 
   try {
     const user = await User.findOne({ where: { email } });
@@ -151,18 +144,7 @@ const login = async (req, res, next) => {
       await ensureProfileCompleteness(user);
       const sessionId = await createUserSession(user, req);
       res.json({
-        id: user.id,
-        firstName: user.firstName,
-        lastName: user.lastName,
-        name: user.name,
-        email: user.email,
-        role: user.role,
-        bio: user.bio,
-        avatar_url: user.avatar_url,
-        isProfileComplete: user.isProfileComplete,
-        googleId: user.googleId,
-        hasPassword: !!user.password,
-        purchasedCourses: user.purchasedCourses,
+        ...formatPublicUserProfile(user),
         isNewUser: false,
         token: generateToken(user.id, sessionId),
       });
@@ -314,18 +296,7 @@ const googleLogin = async (req, res, next) => {
     const token = generateToken(user.id, sessionId);
 
     res.json({
-      id: user.id,
-      firstName: user.firstName,
-      lastName: user.lastName,
-      name: user.name,
-      email: user.email,
-      role: user.role,
-      bio: user.bio,
-      avatar_url: user.avatar_url,
-      isProfileComplete: user.isProfileComplete,
-      googleId: user.googleId,
-      hasPassword: !!user.password,
-      purchasedCourses: user.purchasedCourses,
+      ...formatPublicUserProfile(user),
       isNewUser,
       token,
     });
@@ -346,7 +317,7 @@ const googleLogin = async (req, res, next) => {
 };
 
 const forgotPassword = async (req, res, next) => {
-  const { email } = req.body;
+  const email = normalizeEmail(req.body.email);
 
   // Identical response whether or not the account exists (prevents user enumeration)
   const genericResponse = {

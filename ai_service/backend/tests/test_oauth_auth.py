@@ -1,4 +1,3 @@
-
 import sys
 import time
 from pathlib import Path
@@ -10,7 +9,7 @@ import jwt
 import oauth_auth
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 from oauth_auth import OAuth2Middleware
 
@@ -108,14 +107,19 @@ def build_jwt_test_app(monkeypatch, scope="ai:access"):
     test_app.add_middleware(oauth_auth.OAuth2Middleware)
 
     @test_app.get("/protected")
-    def protected():
-        return {"status": "authorized"}
+    def protected(request: Request):
+        return {
+            "status": "authorized",
+            "oauth_claims": request.scope.get("state", {}).get("oauth_claims"),
+        }
 
     claims = {
         "iss": "https://issuer.example",
         "aud": "ai-service",
         "exp": int(time.time()) + 300,
         "scope": scope,
+        "client_id": "test-client",
+        "azp": "test-authorized-party",
     }
 
     valid_token = jwt.encode(claims, private_pem, algorithm="RS256")
@@ -180,3 +184,18 @@ def test_static_files_require_authentication(monkeypatch, tmp_path):
     response = TestClient(test_app).get("/video-stream/sample.mp4")
 
     assert response.status_code == 401
+
+
+def test_verified_client_claims_are_exposed_to_downstream_services(monkeypatch):
+    test_client, token, _ = build_jwt_test_app(monkeypatch)
+
+    response = test_client.get(
+        "/protected",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["oauth_claims"] == {
+        "client_id": "test-client",
+        "azp": "test-authorized-party",
+    }
