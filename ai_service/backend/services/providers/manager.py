@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from fastapi import HTTPException
@@ -36,6 +37,18 @@ from backend.utils.logging_utils import log_event, short_error
 
 gemini_provider = GeminiProvider()
 groq_provider = GroqProvider()
+
+
+def hint_reveals_answer(answer: str, hint: str) -> bool:
+    """Return True when the hint contains the complete answer as a phrase."""
+    normalized_answer = " ".join(answer.split()).casefold()
+    normalized_hint = " ".join(hint.split()).casefold()
+
+    if not normalized_answer:
+        return False
+
+    pattern = r"(?<!\w)" + re.escape(normalized_answer) + r"(?!\w)"
+    return re.search(pattern, normalized_hint) is not None
 
 
 def generate_lesson_script(data: LessonRequest) -> tuple[str, str, str]:
@@ -195,6 +208,10 @@ def generate_flashcards(data: FlashcardRequest) -> list[Flashcard]:
             cards = [Flashcard.model_validate(card) for card in flashcard_data]
             if len({normalize_question(card.front) for card in cards}) != data.count:
                 raise ValueError("Flashcard questions must be unique.")
+
+            for card in cards:
+                if hint_reveals_answer(card.back, card.hint):
+                    raise ValueError("Flashcard hint reveals the complete answer.")
 
             return [
                 Flashcard.model_validate({**card.model_dump(), "id": index})
